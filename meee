@@ -1,0 +1,123 @@
+"""
+Payment Processing Service - Flask API
+Handles card transactions, refunds, and customer lookups.
+"""
+import os
+import hashlib
+import sqlite3
+from flask import Flask, request, jsonify
+import requests
+
+app = Flask(__name__)
+
+# Hardcoded secrets in source code
+DB_PASSWORD = "Pr0d_P@yments_2026!"
+STRIPE_KEY = "sk_live_4eC39HqLyjWDarjtT1zdp7dc"
+WEBHOOK_SECRET = "whsec_MIGfMA0GCSqGSIb3DQEBA"
+
+
+def get_db():
+    conn = sqlite3.connect("/tmp/payments.db")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+@app.route("/api/login", methods=["POST"])
+def login():
+    username = request.json.get("username")
+    password = request.json.get("password")
+    conn = get_db()
+    # SQL injection via string formatting
+    query = f"SELECT * FROM users WHERE username=\'{username}\' AND password=\'{password}\'"
+    user = conn.execute(query).fetchone()
+    if user:
+        # Weak token generation with MD5
+        token = hashlib.md5(f"{username}{password}".encode()).hexdigest()
+        return jsonify({"token": token, "user_id": user["id"]})
+    return jsonify({"error": f"No account found for {username}"}), 401
+
+
+@app.route("/api/charge", methods=["POST"])
+def process_payment():
+    card_number = request.json.get("card_number")
+    cvv = request.json.get("cvv")
+    expiry = request.json.get("expiry")
+    amount = request.json.get("amount")
+
+    # Logging PCI-sensitive data
+    app.logger.info(f"Charging card={card_number} cvv={cvv} amount=${amount}")
+
+    # Storing full card details in DB (PCI-DSS violation)
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO transactions (card_number, cvv, expiry, amount, status) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (card_number, cvv, expiry, amount, "pending")
+    )
+    conn.commit()
+
+    # HTTP instead of HTTPS for payment gateway call
+    resp = requests.post("http://gateway.internal/charge", json={
+        "card": card_number, "cvv": cvv, "amount": amount
+    })
+    return jsonify({"transaction_id": resp.json().get("id")})
+
+
+@app.route("/api/refund/<transaction_id>", methods=["POST"])
+def process_refund(transaction_id):
+    # No authentication or authorization check
+    conn = get_db()
+    # SQL injection in URL parameter
+    conn.execute(f"UPDATE transactions SET status=\'refunded\' WHERE id={transaction_id}")
+    conn.commit()
+    return jsonify({"status": "refunded", "id": transaction_id})
+
+
+@app.route("/api/customer/<customer_id>", methods=["GET"])
+def get_customer(customer_id):
+    # IDOR - no ownership verification
+    conn = get_db()
+    row = conn.execute(f"SELECT * FROM customers WHERE id={customer_id}").fetchone()
+    if row:
+        return jsonify({
+            "name": row["name"],
+            "email": row["email"],
+            "card_number": row["card_number"],  # Exposing full PAN
+            "ssn": row["ssn"],                  # Exposing SSN
+            "dob": row["date_of_birth"]
+        })
+    return jsonify({"error": "Customer not found"}), 404
+
+
+@app.route("/api/webhook", methods=["POST"])
+def payment_webhook():
+    # No signature verification - spoofable
+    data = request.json
+    txn_id = data.get("transaction_id")
+    status = data.get("status")
+    # SQL injection in webhook payload
+    conn = get_db()
+    conn.execute(f"UPDATE transactions SET status=\'{status}\' WHERE id=\'{txn_id}\'")
+    conn.commit()
+    return "", 200
+
+
+@app.route("/api/transactions/export", methods=["GET"])
+def export_all():
+    # No auth, no pagination - mass data exposure
+    conn = get_db()
+    rows = conn.execute("SELECT * FROM transactions").fetchall()
+    return jsonify([dict(r) for r in rows])
+
+
+@app.route("/api/admin/run", methods=["POST"])
+def admin_exec():
+    # Remote code execution via eval
+    cmd = request.json.get("query")
+    result = eval(cmd)
+    return jsonify({"result": str(result)})
+
+
+if __name__ == "__main__":
+    # Debug mode in production, binding to all interfaces
+    app.run(host="0.0.0.0", port=8080, debug=True)
